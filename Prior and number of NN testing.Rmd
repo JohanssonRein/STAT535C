@@ -407,6 +407,7 @@ fit_nngp <- function(
     priors,
     n_chains,
     n_neighbors,
+    seed = 535,
     n_iter = 5000,
     run_name = NULL
 ) {
@@ -417,51 +418,34 @@ fit_nngp <- function(
 
   formula_nngp <- spatial_response ~ 1
 
-  v <- var(rent_AB_train_spatial$spatial_response)
-
   beta_initial <- mean(rent_AB_train_spatial$spatial_response)
 
-    # different values for each chain
-  sigma2_initial <- v * seq(
-    0.2, 0.8,
-    length.out = n_chains
-  )
-
-  tau2_initial <- v * seq(
-    0.8, 0.2,
-    length.out = n_chains
-  )
-
-  #This is here from Jonhson's original values, if we have more chains then
-  # phi initial helps distribute the chains along different phi's
-  phi_template <- c(0.2, 0.5, 1, 2)
-
-  phi_initial <- approx(
-    x = seq_along(phi_template),
-    y = phi_template,
-    xout = seq(1, 4, length.out = n_chains)
-  )$y
-
-  # nu starts at 1 for every chain, as in your original code
-  nu_initial <- rep(1, n_chains)
-
-  
-  # from here these are just checks
-  # Check that starting values are within the prior support
+  # Starting values for sigma.sq, tau.sq, phi and nu are drawn from their priors. A single seed makes the draws reproducible.
   prior_names <- tolower(names(priors))
+  get_prior <- function(nm) priors[[which(prior_names == tolower(nm))]]
 
-  phi_bounds <- priors[[which(prior_names == "phi.unif")]]
-  nu_bounds <- priors[[which(prior_names == "nu.unif")]]
+  # Inverse-gamma 
+  r_ig <- function(n, ab) 1 / rgamma(n, shape = ab[1], rate = ab[2])
 
-  if (any(phi_initial <= phi_bounds[1] |
-          phi_initial >= phi_bounds[2])) {
-    stop("Some phi starting values are outside the prior support.")
-  }
+  set.seed(seed)
 
-  if (any(nu_initial <= nu_bounds[1] |
-          nu_initial >= nu_bounds[2])) {
-    stop("nu = 1 is outside the prior support.")
-  }
+  sigma2_initial <- r_ig(n_chains, get_prior("sigma.sq.ig"))
+  tau2_initial   <- r_ig(n_chains, get_prior("tau.sq.ig"))
+
+  phi_bounds <- get_prior("phi.unif")
+  phi_initial <- runif(n_chains, phi_bounds[1], phi_bounds[2])
+
+  nu_bounds <- get_prior("nu.unif")
+  nu_initial <- runif(n_chains, nu_bounds[1], nu_bounds[2])
+
+  starting_values <- data.frame(
+    chain = seq_len(n_chains),
+    sigma.sq = sigma2_initial,
+    tau.sq = tau2_initial,
+    phi = phi_initial,
+    nu = nu_initial
+  )
+  print(starting_values)
 
   # ----------------------------------
   # Storage
@@ -484,7 +468,8 @@ fit_nngp <- function(
 
   for (i in seq_len(n_chains)) {
 
-    set.seed(123 + i)
+    # Seed for the MCMC itself (differs by chain)
+    set.seed(seed + i)
 
     starting_i <- list(
       beta = beta_initial,
@@ -509,7 +494,8 @@ fit_nngp <- function(
       cov.model = "matern",
       n.samples = n_iter,
       n.omp.threads = 4,
-      fit.rep = FALSE,
+      # This has to be true to get training error later
+      fit.rep = TRUE,
       verbose = TRUE,
       n.report = 500
     )
@@ -551,7 +537,8 @@ fit_nngp <- function(
     list(
       fits_nngp = fits_nngp,
       runtime_nngp = runtime_nngp,
-      total_runtime_nngp = total_runtime_nngp
+      total_runtime_nngp = total_runtime_nngp,
+      starting_values = starting_values
     )
   )
 }
@@ -570,12 +557,79 @@ result_1 <- fit_nngp(
 )
 ```
 
+Code to make plots for the results:
+
+Plot for run time as n increases.
+
+```{r}
+## THIS IS TO BE CHANGED TO THE NAME OF THE RESULTS
+results_by_neighbors <- list(
+  "1"  = result_nn1,
+  "5" = result_nn15,
+  "10" = result_nn10,
+  "25" = result_nn25,
+  "50" = result_nn50,
+  "100" = result_nn100
+)
+
+runtime_results <- tibble(
+  n_neighbors = as.numeric(names(results_by_neighbors)),
+
+  total_runtime = sapply(
+    results_by_neighbors,
+    function(x) x$total_runtime_nngp
+  )
+) %>%
+  arrange(n_neighbors)
+
+# This should make it minutes
+runtime_results <- runtime_results %>%
+  mutate(
+    total_runtime_minutes = total_runtime / 60
+  )
+
+
+ggplot(
+  runtime_results,
+  aes(
+    x = n_neighbors,
+    y = total_runtime_minutes
+  )
+) +
+  geom_line(linewidth = 0.8) +
+  geom_point(size = 3) +
+  scale_x_continuous(
+    breaks = runtime_results$n_neighbors
+  ) +
+  labs(
+    title = "NNGP Runtime vs Number of Neighbours",
+    x = "Number of Neighbours",
+    y = "Total Runtime of all 4 chains (minutes)"
+  )
+```
+
+
+Tradining erros vs # of neighbours plot
+
+```{r}
+
+```
 
 
 ```{r}
 
 ```
 
+
+
+```{r}
+
+```
+
+
+```{r}
+
+```
 
 
 ```{r}
