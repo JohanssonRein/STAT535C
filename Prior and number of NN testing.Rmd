@@ -421,6 +421,7 @@ fit_nngp <- function(
 
   beta_initial <- mean(rent_AB_train_spatial$spatial_response)
 
+    # different values for each chain
   sigma2_initial <- v * seq(
     0.2, 0.8,
     length.out = n_chains
@@ -431,7 +432,8 @@ fit_nngp <- function(
     length.out = n_chains
   )
 
-  # Preserve your original starting values for four chains
+  #This is here from Jonhson's original values, if we have more chains then
+  # phi initial helps distribute the chains along different phi's
   phi_template <- c(0.2, 0.5, 1, 2)
 
   phi_initial <- approx(
@@ -443,6 +445,8 @@ fit_nngp <- function(
   # nu starts at 1 for every chain, as in your original code
   nu_initial <- rep(1, n_chains)
 
+  
+  # from here these are just checks
   # Check that starting values are within the prior support
   prior_names <- tolower(names(priors))
 
@@ -558,10 +562,10 @@ fit_nngp <- function(
 Lets run it to see what happens
 
 ```{r}
-result_1 <- fit_nngp_chains(
+result_1 <- fit_nngp(
   priors = priors_new,
-  n_chains = 1,
-  n_neighbors = 1,
+  n_chains = 2,
+  n_neighbors = 5,
   n_iter = 1000
 )
 ```
