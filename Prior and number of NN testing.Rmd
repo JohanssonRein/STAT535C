@@ -1,0 +1,579 @@
+---
+title: "Prior and number of NN testing"
+output: pdf_document
+date: "2026-11-24"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## R Markdown
+
+```{r}
+library(geoR)
+library(MASS)
+library(coda)
+library(fields)
+library(spdep)
+library(tidyverse)
+library(sf)
+```
+
+
+On this file I will play with different values of the priors and number of neighbors.
+
+Before that I gotta pull all the procedure from NNGP Calgary data.R
+
+
+First father all the data
+```{r}
+#Read the data， the data is also available on my Github: https://github.com/JohanssonRein/STAT535C/blob/main/rentfaster.csv
+rental <- read_csv("rentfaster.csv", na = c("", "NA", "none"))
+
+#By running nrow(rental) and ncol(rental),
+#the data has 25771 rows (observations) and 18 columns (covariates)
+
+#We restrict to observations in Calgary, Alberta. This creates 9836 observations
+rental_AB <- rental %>%
+  filter(province == "Alberta", city == "Calgary")
+
+# Data cleaning processes:
+
+rent_AB <- rental_AB %>%
+  # This makes sure to assign 0 bedrooms to a studio apartment, as well as make the 
+  # number of bedrooms, as well as square feet numeric, by using parse_number function 
+  mutate(
+    
+    beds = if_else(
+      grepl("Studio|none", beds, ignore.case = TRUE),
+      "0",
+      as.character(beds)
+    ),
+    beds = parse_number(beds),
+    
+    baths = case_match(baths, NA ~ 0, .default = baths),
+    
+    #Here we decode whether pets are allowed as a binary variable
+    i_cats_allowed = as.integer(cats),
+    i_dogs_allowed = as.integer(dogs),
+    i_pets_allowed = as.integer(cats | dogs),
+    
+    sq_feet = as.numeric(
+      stringr::str_extract(
+        gsub(",","", as.character(sq_feet)),
+        "[0-9]+\\.?[0-9]*"
+      )
+    ),
+    
+    #We divide the property into the following main types:
+    property_type = case_when(
+      type %in% c("Apartment","Condo Unit") ~ "Apartment",
+      type %in% c("House","Townhouse") ~ "House", 
+      type == "Basement" ~ "Basement",
+      type == "Room For Rent" ~ "Room For Rent",
+      TRUE ~ "Others"
+    ),
+    
+    #Encoding property types as indicators for modelling.
+    i_Apartment = as.integer(property_type == "Apartment"),
+    i_House = as.integer(property_type == "House"),
+    i_Basement = as.integer(property_type == "Basement"),
+    i_Room = as.integer(property_type == "Room For Rent"),
+    
+    property_type = factor(
+        property_type,
+        levels = c(
+          "Apartment",
+          "Basement",
+          "House",
+          "Room For Rent",
+          "Others"
+        )
+    )
+    
+  ) %>%
+  # We would like to remove some extreme observations, or bad data points. 
+  # Especially, we restrict our attention to the Calgary-Edmonton area to avoid extremely little observations across remote places, since Calgary-Edmonton area itself takes up to 10510 observations.
+  filter(
+    !is.na(price),
+    price > 200,
+    price < 10000,
+    beds <= 6,
+    !type %in% c("Office Space", "Parking Spot", "Storage"),
+    is.finite(latitude),
+    is.finite(longitude),
+    longitude >= -114.5,
+    longitude <= -113.0,
+    latitude >= 50.8,
+    latitude <= 53.8
+  )
+
+#Finally, the cleaned data has 9657 observations here
+
+#rent_AB <- rent_AB %>%
+#filter(!is.na(sq_feet))
+
+
+rent_AB <- rent_AB %>%
+
+  mutate(
+         i_one_bath = as.integer(baths == 1),
+         i_one_bed = as.integer(beds == 1),
+         i_1b1b = i_one_bed*i_one_bath,
+         beds_c3 = pmin(beds, 3),
+         beds_c4 = pmin(beds, 4),
+         beds_c5 = pmin(beds, 5),
+         i_Furnished = as.integer(furnishing == "Furnished"),
+         i_Unfurnished = as.integer(furnishing == "Unfurnished"),
+         i_not_Room = as.integer(i_Room == 0),
+         i_beds_ge4 = as.integer(beds >= 4),
+         i_beds_ge5 = as.integer(beds >= 5),
+         i_baths_gt3 = as.integer(baths > 3),
+         baths_c4 = pmin(baths, 4),
+         i_immed_avail = as.integer(availability_date == "Immediate"),
+         i_Furnished_i_Apartment = i_Furnished*i_Apartment,
+         i_Furnished_i_House = i_Furnished*i_House,
+         #sq_feet_i_Apartment = sq_feet*i_Apartment,
+         #sq_feet_i_House = sq_feet*i_House,
+         beds_c5_i_not_Room = beds_c5 * i_not_Room,
+         beds_c5_i_Apartment = beds_c5 * i_Apartment,
+         baths_c4_i_not_Room = baths_c4 * i_not_Room
+)
+
+
+#Since prices are positive, we work with log-price (maybe it is worth to examine using price instead of log-price)
+rent_AB <- rent_AB %>% mutate(log_price = log(price))
+
+```
+
+
+Make train and test splits as well as the baseline linear model (model 17 on linear model dev)
+I want to mention that here I am splitting geographically the observations such that the linear model is made using all of the 9657 obvservations but the same locations does not appear on both the train and test set. 
+
+```{r}
+set.seed(535)
+
+# Identify unique spatial locations
+locations <- rent_AB %>%
+  distinct(longitude, latitude) %>%
+  arrange(longitude, latitude) %>%
+  mutate(site_id = row_number())
+
+# Randomly select 80% of locations for training
+train_sites <- sample(
+  locations$site_id,
+  size = floor(0.8 * nrow(locations))
+)
+
+# Assign each location to training or testing
+locations <- locations %>%
+  mutate(
+    dataset = if_else(site_id %in% train_sites, "train", "test")
+  )
+
+# Assign the original observations to their respective datasets
+rent_AB_split <- rent_AB %>%
+  left_join(
+    locations,
+    by = c("longitude", "latitude")
+  )
+
+# Create training and testing datasets
+rent_AB_train <- rent_AB_split %>%
+  filter(dataset == "train")
+
+rent_AB_test <- rent_AB_split %>%
+  filter(dataset == "test")
+
+
+## Check the train/test split
+
+# Number of individual observations
+cat("Training observations:", nrow(rent_AB_train), "\n")
+cat("Testing observations:", nrow(rent_AB_test), "\n")
+
+# Number of unique spatial locations
+cat("Training locations:", n_distinct(rent_AB_train$site_id), "\n")
+cat("Testing locations:", n_distinct(rent_AB_test$site_id), "\n")
+
+# Check that all observations have been assigned
+stopifnot(
+  nrow(rent_AB_train) + nrow(rent_AB_test) == nrow(rent_AB)
+)
+
+# Check that there are no overlapping locations
+overlap <- inner_join(
+  rent_AB_train %>% distinct(longitude, latitude),
+  rent_AB_test %>% distinct(longitude, latitude),
+  by = c("longitude", "latitude")
+)
+
+stopifnot(nrow(overlap) == 0)
+
+
+## Part 3: Fit the baseline linear regression
+
+rent_AB_lm <- lm(
+  log_price ~ i_pets_allowed + i_Room + i_Basement + i_Furnished +
+    i_Furnished_i_Apartment + beds_c5_i_Apartment +
+    beds_c5_i_not_Room + baths_c4_i_not_Room,
+  data = rent_AB_train
+)
+
+# Examine regression results
+summary(rent_AB_lm)
+
+
+## Part 4: Calculate fitted values and residuals
+
+# Training set: fitted values and residuals
+rent_AB_train <- rent_AB_train %>%
+  mutate(
+    fitted_log_price = as.numeric(
+      predict(rent_AB_lm, newdata = rent_AB_train)
+    ),
+    resid_lm = log_price - fitted_log_price
+  )
+
+# Testing set: predictions and residuals
+rent_AB_test <- rent_AB_test %>%
+  mutate(
+    predicted_log_price = as.numeric(
+      predict(rent_AB_lm, newdata = rent_AB_test)
+    ),
+    predicted_residual = log_price - predicted_log_price
+  )
+
+
+```
+
+Here in order to be able to work with NNGP there cant be duplicate coordinates. Because of this I will keep the same train and test splits as before but I will aggregate both the train and test sets such that we have unique spatial locations. I will also transform the spatial coordinates into KM.
+
+
+
+```{r}
+# Train data
+rent_AB_train_spatial <- rent_AB_train %>%
+  group_by(site_id, longitude, latitude) %>%
+  summarise(
+    n_site = n(),
+    mean_log_price = mean(log_price),
+    mean_fitted = mean(fitted_log_price),
+    spatial_response = mean(resid_lm),
+    .groups = "drop"
+  )
+
+
+#Test data
+rent_AB_test_spatial <- rent_AB_test %>%
+  group_by(site_id, longitude, latitude) %>%
+  summarise(
+    n_site = n(),
+    mean_log_price = mean(log_price),
+    mean_fitted = mean(predicted_log_price),
+    spatial_response = mean(log_price - predicted_log_price),
+    .groups = "drop"
+  )
+
+# Number of unique spatial locations
+nrow(rent_AB_train_spatial)
+nrow(rent_AB_test_spatial)
+
+
+# Checks to be sure eveything is alright (it is)
+# Number of original listings represented
+#sum(rent_AB_train_spatial$n_site)
+#sum(rent_AB_test_spatial$n_site)
+
+# Check that we have one row per location
+#anyDuplicated(rent_AB_train_spatial$site_id)
+#anyDuplicated(rent_AB_test_spatial$site_id)
+
+
+
+# Convert training data to an sf object
+rent_AB_train_sf <- st_as_sf(
+  rent_AB_train_spatial,
+  coords = c("longitude", "latitude"),
+  crs = 4326,
+  remove = FALSE
+)
+
+# Project to Statistics Canada Lambert
+rent_AB_train_sf <- st_transform(
+  rent_AB_train_sf,
+  crs = 3347
+)
+
+# Extract projected coordinates in kilometres
+coords_train <- st_coordinates(rent_AB_train_sf) / 1000
+
+# Add coordinates to the training dataset
+rent_AB_train_spatial <- rent_AB_train_spatial %>%
+  mutate(
+    x_km = coords_train[, 1],
+    y_km = coords_train[, 2]
+  )
+
+
+# Convert testing data to an sf object
+rent_AB_test_sf <- st_as_sf(
+  rent_AB_test_spatial,
+  coords = c("longitude", "latitude"),
+  crs = 4326,
+  remove = FALSE
+)
+
+# Project to Statistics Canada Lambert
+rent_AB_test_sf <- st_transform(
+  rent_AB_test_sf,
+  crs = 3347
+)
+
+# Extract projected coordinates in kilometres
+coords_test <- st_coordinates(rent_AB_test_sf) / 1000
+
+# Add coordinates to the testing dataset
+rent_AB_test_spatial <- rent_AB_test_spatial %>%
+  mutate(
+    x_km = coords_test[, 1],
+    y_km = coords_test[, 2]
+  )
+
+coords_train <- as.matrix(
+  rent_AB_train_spatial[, c("x_km", "y_km")]
+)
+
+coords_test <- as.matrix(
+  rent_AB_test_spatial[, c("x_km", "y_km")]
+)
+
+
+#checks to make sure evrything is alright (it is)
+# Dimensions
+#dim(coords_train)
+#dim(coords_test)
+
+# Check for duplicated coordinates
+#anyDuplicated(as.data.frame(coords_train))
+#anyDuplicated(as.data.frame(coords_test))
+
+# Check for missing or infinite coordinates
+#all(is.finite(coords_train))
+#all(is.finite(coords_test))
+
+# Examine coordinate ranges
+#summary(rent_AB_train_spatial[, c("x_km", "y_km")])
+#summary(rent_AB_test_spatial[, c("x_km", "y_km")])
+
+```
+
+Now its time to make the actual NNGP and test different values.
+
+
+This is the setup
+
+```{r}
+
+formula_nngp <- spatial_response ~ 1
+
+v <- var(rent_AB_train_spatial$spatial_response)
+
+priors_new <- list(
+  sigma.sq.IG = c(2, v / 2),
+  tau.sq.IG = c(2, v / 2),
+  phi.Unif = c(0.01, 10),
+  nu.Unif = c(0.5, 1.5)
+)
+
+tuning_response <- list(
+  sigma.sq = 0.05,
+  tau.sq = 0.05,
+  phi = 0.05,
+  nu = 0.05
+)
+
+n_iter <- 5000
+
+
+```
+
+
+
+This is the function
+```{r}
+fit_nngp <- function(
+    priors,
+    n_chains,
+    n_neighbors,
+    n_iter = 5000,
+    run_name = NULL
+) {
+
+  # ----------------------------------
+  # Initial values
+  # ----------------------------------
+
+  formula_nngp <- spatial_response ~ 1
+
+  v <- var(rent_AB_train_spatial$spatial_response)
+
+  beta_initial <- mean(rent_AB_train_spatial$spatial_response)
+
+  sigma2_initial <- v * seq(
+    0.2, 0.8,
+    length.out = n_chains
+  )
+
+  tau2_initial <- v * seq(
+    0.8, 0.2,
+    length.out = n_chains
+  )
+
+  # Preserve your original starting values for four chains
+  phi_template <- c(0.2, 0.5, 1, 2)
+
+  phi_initial <- approx(
+    x = seq_along(phi_template),
+    y = phi_template,
+    xout = seq(1, 4, length.out = n_chains)
+  )$y
+
+  # nu starts at 1 for every chain, as in your original code
+  nu_initial <- rep(1, n_chains)
+
+  # Check that starting values are within the prior support
+  prior_names <- tolower(names(priors))
+
+  phi_bounds <- priors[[which(prior_names == "phi.unif")]]
+  nu_bounds <- priors[[which(prior_names == "nu.unif")]]
+
+  if (any(phi_initial <= phi_bounds[1] |
+          phi_initial >= phi_bounds[2])) {
+    stop("Some phi starting values are outside the prior support.")
+  }
+
+  if (any(nu_initial <= nu_bounds[1] |
+          nu_initial >= nu_bounds[2])) {
+    stop("nu = 1 is outside the prior support.")
+  }
+
+  # ----------------------------------
+  # Storage
+  # ----------------------------------
+
+  fits_nngp <- vector("list", n_chains)
+
+  runtime_nngp <- numeric(n_chains)
+
+  # File naming
+  if (is.null(run_name)) {
+    run_name <- paste0("NNGP_Matern_NN", n_neighbors)
+  }
+
+  total_start <- proc.time()[["elapsed"]]
+
+  # ----------------------------------
+  # Run NNGP
+  # ----------------------------------
+
+  for (i in seq_len(n_chains)) {
+
+    set.seed(123 + i)
+
+    starting_i <- list(
+      beta = beta_initial,
+      sigma.sq = sigma2_initial[i],
+      tau.sq = tau2_initial[i],
+      phi = phi_initial[i],
+      nu = nu_initial[i]
+    )
+
+    start_time <- proc.time()[["elapsed"]]
+
+    result <- spNNGP::spNNGP(
+      formula = formula_nngp,
+      data = rent_AB_train_spatial,
+      coords = coords_train,
+      method = "response",
+      family = "gaussian",
+      n.neighbors = n_neighbors,
+      starting = starting_i,
+      tuning = tuning_response,
+      priors = priors,
+      cov.model = "matern",
+      n.samples = n_iter,
+      n.omp.threads = 4,
+      fit.rep = FALSE,
+      verbose = TRUE,
+      n.report = 500
+    )
+
+    runtime_nngp[i] <-
+      proc.time()[["elapsed"]] - start_time
+
+    stopifnot(
+      all(is.finite(result$p.theta.samples))
+    )
+
+    fits_nngp[[i]] <- result
+
+    saveRDS(
+      result,
+      paste0(run_name, "_chain_", i, ".rds")
+    )
+
+    saveRDS(
+      runtime_nngp,
+      paste0(run_name, "_runtime.rds")
+    )
+  }
+
+  total_runtime_nngp <-
+    proc.time()[["elapsed"]] - total_start
+
+  cat(
+    "Total runtime:",
+    total_runtime_nngp / 60,
+    "minutes\n"
+  )
+
+  # ----------------------------------
+  # Return results
+  # ----------------------------------
+
+  return(
+    list(
+      fits_nngp = fits_nngp,
+      runtime_nngp = runtime_nngp,
+      total_runtime_nngp = total_runtime_nngp
+    )
+  )
+}
+```
+
+
+
+Lets run it to see what happens
+
+```{r}
+result_1 <- fit_nngp_chains(
+  priors = priors_new,
+  n_chains = 1,
+  n_neighbors = 1,
+  n_iter = 1000
+)
+```
+
+
+
+```{r}
+
+```
+
+
+
+```{r}
+
+```
