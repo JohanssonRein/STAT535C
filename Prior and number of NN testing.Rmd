@@ -557,38 +557,68 @@ result_1 <- fit_nngp(
 )
 ```
 
+Johnson ran the function above on his PC for many of the large # of NN so I need to gather the results on this file so that I can work with them
+
+This chunk does this:
+```{r}
+# Folder containing the saved NNGP results
+results_dir <- "STAT535_Final_project/NNGP_results"
+
+# Load all chains
+for (nn in c(25, 50, 100)) {
+  for (chain in 1:4) {
+
+    file_name <- paste0(
+      "NNGP_Matern_NN", nn,
+      "_chain_", chain, ".rds"
+    )
+
+    object_name <- paste0(
+      "result_nn", nn,
+      "_chain_", chain
+    )
+
+    assign(
+      object_name,
+      readRDS(file.path(results_dir, file_name)),
+      envir = .GlobalEnv
+    )
+  }
+}
+
+# Load runtime files
+runtime_by_neighbors <- list(
+  "25"  = readRDS(file.path(results_dir, "NNGP_Matern_NN25_runtime.rds")),
+  "50"  = readRDS(file.path(results_dir, "NNGP_Matern_NN50_runtime.rds")),
+  "100" = readRDS(file.path(results_dir, "NNGP_Matern_NN100_runtime.rds"))
+)
+
+# Create runtime dataframe
+runtime_results <- tibble(
+  n_neighbors = as.numeric(names(runtime_by_neighbors)),
+
+  total_runtime = sapply(
+    runtime_by_neighbors,
+    sum
+  )
+) %>%
+  arrange(n_neighbors)
+
+# Convert seconds to minutes
+runtime_results <- runtime_results %>%
+  mutate(
+    total_runtime_minutes = total_runtime / 60
+  )
+```
+
+
+
 Code to make plots for the results:
 
 Plot for run time as n increases.
 
 ```{r}
-## THIS IS TO BE CHANGED TO THE NAME OF THE RESULTS
-results_by_neighbors <- list(
-  "1"  = result_nn1,
-  "5" = result_nn15,
-  "10" = result_nn10,
-  "25" = result_nn25,
-  "50" = result_nn50,
-  "100" = result_nn100
-)
-
-runtime_results <- tibble(
-  n_neighbors = as.numeric(names(results_by_neighbors)),
-
-  total_runtime = sapply(
-    results_by_neighbors,
-    function(x) x$total_runtime_nngp
-  )
-) %>%
-  arrange(n_neighbors)
-
-# This should make it minutes
-runtime_results <- runtime_results %>%
-  mutate(
-    total_runtime_minutes = total_runtime / 60
-  )
-
-
+# Plot
 ggplot(
   runtime_results,
   aes(
@@ -609,10 +639,147 @@ ggplot(
 ```
 
 
-Tradining erros vs # of neighbours plot
+Training errors vs # of neighbors plot
+
+First I have to calculate the values of phi, tau and sigma. This will come from the posterior means
+
+
 
 ```{r}
+# ----------------------------------
+# Extract posterior samples
+# ----------------------------------
 
+extract_posterior <- function(fit, component, burnin_prop = 0.5) {
+
+  samples <- as.matrix(fit[[component]])
+
+  burnin <- floor(nrow(samples) * burnin_prop)
+
+  retained_samples <- samples[
+    (burnin + 1):nrow(samples),
+    ,
+    drop = FALSE
+  ]
+
+  return(retained_samples)
+}
+
+
+# ----------------------------------
+# Summarise one NNGP experiment
+# ----------------------------------
+
+summarise_nngp <- function(result, n_neighbors, burnin_prop = 0.5) {
+
+  fits <- result$fits_nngp
+
+  if (length(fits) != 4) {
+    stop(
+      paste(
+        "Expected 4 chains for", n_neighbors,
+        "neighbors, but found", length(fits)
+      )
+    )
+  }
+
+  # Extract retained samples separately for each chain
+  theta_samples <- lapply(
+    fits,
+    extract_posterior,
+    component = "p.theta.samples",
+    burnin_prop = burnin_prop
+  )
+
+  beta_samples <- lapply(
+    fits,
+    extract_posterior,
+    component = "p.beta.samples",
+    burnin_prop = burnin_prop
+  )
+
+
+  # ----------------------------------
+  # Posterior means for each chain
+  # ----------------------------------
+
+  chain_summary <- map_dfr(
+    seq_along(fits),
+    function(i) {
+
+      theta_mean <- colMeans(theta_samples[[i]])
+      beta_mean <- colMeans(beta_samples[[i]])
+
+      tibble(
+        n_neighbors = as.numeric(n_neighbors),
+        chain = i,
+        parameter = c(names(theta_mean), names(beta_mean)),
+        posterior_mean = c(
+          as.numeric(theta_mean),
+          as.numeric(beta_mean)
+        )
+      )
+    }
+  )
+
+
+  # ----------------------------------
+  # Combine all four chains
+  # ----------------------------------
+
+  theta_all <- do.call(rbind, theta_samples)
+  beta_all <- do.call(rbind, beta_samples)
+
+  theta_posterior_mean <- colMeans(theta_all)
+  beta_posterior_mean <- colMeans(beta_all)
+
+  overall_summary <- tibble(
+    n_neighbors = as.numeric(n_neighbors),
+    parameter = c(
+      names(theta_posterior_mean),
+      names(beta_posterior_mean)
+    ),
+    posterior_mean = c(
+      as.numeric(theta_posterior_mean),
+      as.numeric(beta_posterior_mean)
+    )
+  )
+
+  list(
+    chain_summary = chain_summary,
+    overall_summary = overall_summary
+  )
+}
+
+
+# ----------------------------------
+# Apply to all six experiments
+# ----------------------------------
+
+nngp_summaries <- imap(
+  results_by_neighbors,
+  summarise_nngp
+)
+
+
+# Posterior means for each individual chain
+posterior_means_by_chain <- map_dfr(
+  nngp_summaries,
+  "chain_summary"
+)
+
+
+# Overall posterior means across all four chains
+posterior_means <- map_dfr(
+  nngp_summaries,
+  "overall_summary"
+)
+
+
+# Display overall posterior means
+posterior_means %>%
+  arrange(n_neighbors, parameter) %>%
+  print(n = Inf)
 ```
 
 
