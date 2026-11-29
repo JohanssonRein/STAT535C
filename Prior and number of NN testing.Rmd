@@ -371,6 +371,7 @@ coords_test <- as.matrix(
 
 Now its time to make the actual NNGP and test different values.
 
+(We have 2636 training data and 659 testing data)
 
 This is the setup
 
@@ -557,68 +558,272 @@ result_1 <- fit_nngp(
 )
 ```
 
-Johnson ran the function above on his PC for many of the large # of NN so I need to gather the results on this file so that I can work with them
-
-This chunk does this:
-```{r}
-# Folder containing the saved NNGP results
-results_dir <- "STAT535_Final_project/NNGP_results"
-
-# Load all chains
-for (nn in c(25, 50, 100)) {
-  for (chain in 1:4) {
-
-    file_name <- paste0(
-      "NNGP_Matern_NN", nn,
-      "_chain_", chain, ".rds"
-    )
-
-    object_name <- paste0(
-      "result_nn", nn,
-      "_chain_", chain
-    )
-
-    assign(
-      object_name,
-      readRDS(file.path(results_dir, file_name)),
-      envir = .GlobalEnv
-    )
-  }
-}
-
-# Load runtime files
-runtime_by_neighbors <- list(
-  "25"  = readRDS(file.path(results_dir, "NNGP_Matern_NN25_runtime.rds")),
-  "50"  = readRDS(file.path(results_dir, "NNGP_Matern_NN50_runtime.rds")),
-  "100" = readRDS(file.path(results_dir, "NNGP_Matern_NN100_runtime.rds"))
-)
-
-# Create runtime dataframe
-runtime_results <- tibble(
-  n_neighbors = as.numeric(names(runtime_by_neighbors)),
-
-  total_runtime = sapply(
-    runtime_by_neighbors,
-    sum
-  )
-) %>%
-  arrange(n_neighbors)
-
-# Convert seconds to minutes
-runtime_results <- runtime_results %>%
-  mutate(
-    total_runtime_minutes = total_runtime / 60
-  )
-```
-
-
-
 Code to make plots for the results:
 
 Plot for run time as n increases.
 
+Read the results
 ```{r}
-# Plot
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+
+rds_dir <- "."
+neighbor_counts <- c(25, 50, 100)
+chain_ids <- 1:4
+burn_in <- 2000L
+parameters <- c("sigma.sq", "tau.sq", "phi")
+
+fits <- setNames(lapply(neighbor_counts, function(m) {
+  lapply(chain_ids, function(chain) {
+    path <- file.path(
+      rds_dir, sprintf("NNGP_Matern_NN%d_chain_%d.rds", m, chain)
+    )
+    readRDS(path)
+  })
+}), neighbor_counts)
+
+draws <- bind_rows(lapply(neighbor_counts, function(m) {
+  bind_rows(lapply(chain_ids, function(chain) {
+    fit <- fits[[as.character(m)]][[chain]]
+    theta <- as.matrix(fit$p.theta.samples)
+    stopifnot(nrow(theta) > burn_in)
+
+    as.data.frame(theta[, parameters, drop = FALSE]) %>%
+      mutate(
+        iteration = row_number(),
+        neighbors = m,
+        chain = factor(chain)
+      )
+  }))
+})) %>%
+  pivot_longer(all_of(parameters), names_to = "parameter", values_to = "value")
+
+posterior_draws <- filter(draws, iteration > burn_in)
+
+posterior_means <- posterior_draws %>%
+  group_by(neighbors, parameter) %>%
+  summarise(estimate = mean(value), .groups = "drop") %>%
+  pivot_wider(names_from = parameter, values_from = estimate) %>%
+  select(neighbors, all_of(parameters))
+
+knitr::kable(posterior_means, digits = 6)
+
+```
+# Trace-plot and posterior density
+```{r}
+chain_colors <- c(
+  "1" = "#087E8B",
+  "2" = "#CC5B30",
+  "3" = "#6C52A3",
+  "4" = "#526276"
+)
+
+parameter_labels <- c(
+  "sigma.sq" = "Spatial variance",
+  "tau.sq"   = "Nugget variance",
+  "phi"      = "Decay parameter"
+)
+
+nngp_theme <- theme_minimal(base_size = 12) +
+  theme(
+    plot.title = element_text(face = "bold", size = 16),
+    plot.subtitle = element_text(colour = "grey35"),
+    plot.title.position = "plot",
+    strip.text = element_text(face = "bold", hjust = 0),
+    panel.grid.minor = element_blank(),
+    panel.grid.major.x = element_blank(),
+    panel.spacing = grid::unit(1.1, "lines"),
+    legend.position = "bottom"
+  )
+
+for (m in neighbor_counts) {
+  plot_draws <- posterior_draws %>%
+    filter(neighbors == m) %>%
+    mutate(parameter = factor(parameter, levels = parameters))
+
+  diagnostic_plot <- ggplot(plot_draws, aes(colour = chain)) +
+    scale_colour_manual(values = chain_colors) +
+    labs(colour = "Chain") +
+    nngp_theme
+
+  trace_plot <- diagnostic_plot +
+    geom_line(aes(iteration, value), linewidth = 0.28, alpha = 0.7) +
+    facet_wrap(
+      vars(parameter), nrow = 1, scales = "free_y",
+      labeller = as_labeller(parameter_labels)
+    ) +
+    labs(
+      title = paste("MCMC trace plots", m, "neighbors", sep = " · ") ,
+      subtitle = paste("Iterations after burn-in of", burn_in),
+      x = "Iteration", y = NULL
+    )
+
+  density_plot <- diagnostic_plot +
+    geom_density(
+      aes(x = value, fill = chain),
+      linewidth = 0.85, alpha = 0.08, adjust = 1.1,
+      show.legend = c(fill = FALSE)
+    ) +
+    scale_fill_manual(values = chain_colors) +
+    facet_wrap(
+      vars(parameter), nrow = 1, scales = "free",
+      labeller = as_labeller(parameter_labels)
+    ) +
+    labs(
+      title = paste0("Posterior densities · ", m, " neighbors"),
+      subtitle = "Retained draws by chain",
+      x = "Parameter value", y = "Density"
+    )
+
+  print(trace_plot)
+  print(density_plot)
+}
+```
+
+
+#Plot training and testing errors
+```{r}
+# Confirm the saved chains were fitted to these coordinates and OLS residuals.
+train_residual <- rent_AB_train_spatial$spatial_response
+
+for (chain_fits in fits) {
+  for (fit in chain_fits) {
+    stopifnot(
+      isTRUE(all.equal(unname(fit$coords), unname(coords_train),
+                       tolerance = 1e-8)),
+      isTRUE(all.equal(as.numeric(fit$y), train_residual,
+                       tolerance = 1e-8))
+    )
+  }
+}
+
+# spNNGP uses phi * distance in the Matérn correlation.
+matern_cor <- function(distance, phi, nu) {
+  scaled <- phi * distance
+  correlation <- distance
+  correlation[] <- 1
+  positive <- scaled > 0
+  x <- scaled[positive]
+
+  correlation[positive] <-
+    exp(nu * log(x) - (nu - 1) * log(2) - lgamma(nu) - x) *
+    besselK(x, nu, expon.scaled = TRUE)
+
+  correlation
+}
+
+predict_spatial_residual <- function(target_coords, theta, exclude_self = FALSE) {
+  vapply(seq_len(nrow(target_coords)), function(i) {
+    offsets <- sweep(coords_train, 2, target_coords[i, ], "-")
+    distances <- sqrt(rowSums(offsets^2))
+
+    # With exclude_self = TRUE, target_coords is coords_train in the same order.
+    if (exclude_self) distances[i] <- Inf
+
+    nn <- head(order(distances), theta$neighbors)
+    neighbor_distances <- as.matrix(dist(coords_train[nn, , drop = FALSE]))
+
+    K <- theta$sigma.sq *
+      matern_cor(neighbor_distances, theta$phi, theta$nu)
+    diag(K) <- diag(K) + theta$tau.sq
+
+    k <- theta$sigma.sq * matern_cor(distances[nn], theta$phi, theta$nu)
+
+    # Solve K * weights = k using the Cholesky factorization.
+    R <- chol(K)
+    weights <- backsolve(R, forwardsolve(t(R), k))
+    sum(weights * train_residual[nn])
+  }, numeric(1))
+}
+
+rmse <- function(observed, predicted) {
+  sqrt(mean((observed - predicted)^2))
+}
+
+# Map each site-level correction back to every listing at that site.
+train_site <- match(rent_AB_train$site_id, rent_AB_train_spatial$site_id)
+test_site <- match(rent_AB_test$site_id, rent_AB_test_spatial$site_id)
+stopifnot(!anyNA(train_site), !anyNA(test_site))
+
+ols_test_rmse <- rmse(
+  rent_AB_test$log_price, rent_AB_test$predicted_log_price
+)
+
+errors <- bind_rows(lapply(seq_len(nrow(posterior_means)), function(i) {
+  theta <- posterior_means[i, ]
+  theta$nu <-1
+  train_adjustment <- predict_spatial_residual(
+    coords_train, theta, exclude_self = TRUE
+  )
+  test_adjustment <- predict_spatial_residual(coords_test, theta)
+
+  tibble(
+    neighbors = theta$neighbors,
+    Training = rmse(
+      rent_AB_train$log_price,
+      rent_AB_train$fitted_log_price + train_adjustment[train_site]
+    ),
+    Testing = rmse(
+      rent_AB_test$log_price,
+      rent_AB_test$predicted_log_price + test_adjustment[test_site]
+    )
+  )
+}))
+
+knitr::kable(errors, digits = 5)
+
+errors %>%
+  pivot_longer(c(Training, Testing), names_to = "dataset", values_to = "rmse") %>%
+  ggplot(aes(neighbors, rmse, colour = dataset)) +
+  geom_hline(yintercept = ols_test_rmse, linetype = "dashed", colour = "grey45") +
+  geom_line() +
+  geom_point(size = 3) +
+  scale_x_continuous(breaks = neighbor_counts) +
+  labs(
+    x = "Number of neighbors",
+    y = "Listing-level RMSE of log rent",
+    colour = NULL,
+    caption = "Dashed line shows OLS-only testing RMSE."
+  ) +
+  theme_minimal()
+
+```
+
+
+
+
+
+
+
+```{r}
+## THIS IS TO BE CHANGED TO THE NAME OF THE RESULTS
+results_by_neighbors <- list(
+  "1"  = result_nn1,
+  "5" = result_nn15,
+  "10" = result_nn10,
+  "25" = result_nn25,
+  "50" = result_nn50,
+  "100" = result_nn100
+)
+
+runtime_results <- tibble(
+  n_neighbors = as.numeric(names(results_by_neighbors)),
+
+  total_runtime = sapply(
+    results_by_neighbors,
+    function(x) x$total_runtime_nngp
+  )
+) %>%
+  arrange(n_neighbors)
+
+# This should make it minutes
+runtime_results <- runtime_results %>%
+  mutate(
+    total_runtime_minutes = total_runtime / 60
+  )
+
+
 ggplot(
   runtime_results,
   aes(
@@ -639,147 +844,10 @@ ggplot(
 ```
 
 
-Training errors vs # of neighbors plot
-
-First I have to calculate the values of phi, tau and sigma. This will come from the posterior means
-
-
+Tradining erros vs # of neighbours plot
 
 ```{r}
-# ----------------------------------
-# Extract posterior samples
-# ----------------------------------
 
-extract_posterior <- function(fit, component, burnin_prop = 0.5) {
-
-  samples <- as.matrix(fit[[component]])
-
-  burnin <- floor(nrow(samples) * burnin_prop)
-
-  retained_samples <- samples[
-    (burnin + 1):nrow(samples),
-    ,
-    drop = FALSE
-  ]
-
-  return(retained_samples)
-}
-
-
-# ----------------------------------
-# Summarise one NNGP experiment
-# ----------------------------------
-
-summarise_nngp <- function(result, n_neighbors, burnin_prop = 0.5) {
-
-  fits <- result$fits_nngp
-
-  if (length(fits) != 4) {
-    stop(
-      paste(
-        "Expected 4 chains for", n_neighbors,
-        "neighbors, but found", length(fits)
-      )
-    )
-  }
-
-  # Extract retained samples separately for each chain
-  theta_samples <- lapply(
-    fits,
-    extract_posterior,
-    component = "p.theta.samples",
-    burnin_prop = burnin_prop
-  )
-
-  beta_samples <- lapply(
-    fits,
-    extract_posterior,
-    component = "p.beta.samples",
-    burnin_prop = burnin_prop
-  )
-
-
-  # ----------------------------------
-  # Posterior means for each chain
-  # ----------------------------------
-
-  chain_summary <- map_dfr(
-    seq_along(fits),
-    function(i) {
-
-      theta_mean <- colMeans(theta_samples[[i]])
-      beta_mean <- colMeans(beta_samples[[i]])
-
-      tibble(
-        n_neighbors = as.numeric(n_neighbors),
-        chain = i,
-        parameter = c(names(theta_mean), names(beta_mean)),
-        posterior_mean = c(
-          as.numeric(theta_mean),
-          as.numeric(beta_mean)
-        )
-      )
-    }
-  )
-
-
-  # ----------------------------------
-  # Combine all four chains
-  # ----------------------------------
-
-  theta_all <- do.call(rbind, theta_samples)
-  beta_all <- do.call(rbind, beta_samples)
-
-  theta_posterior_mean <- colMeans(theta_all)
-  beta_posterior_mean <- colMeans(beta_all)
-
-  overall_summary <- tibble(
-    n_neighbors = as.numeric(n_neighbors),
-    parameter = c(
-      names(theta_posterior_mean),
-      names(beta_posterior_mean)
-    ),
-    posterior_mean = c(
-      as.numeric(theta_posterior_mean),
-      as.numeric(beta_posterior_mean)
-    )
-  )
-
-  list(
-    chain_summary = chain_summary,
-    overall_summary = overall_summary
-  )
-}
-
-
-# ----------------------------------
-# Apply to all six experiments
-# ----------------------------------
-
-nngp_summaries <- imap(
-  results_by_neighbors,
-  summarise_nngp
-)
-
-
-# Posterior means for each individual chain
-posterior_means_by_chain <- map_dfr(
-  nngp_summaries,
-  "chain_summary"
-)
-
-
-# Overall posterior means across all four chains
-posterior_means <- map_dfr(
-  nngp_summaries,
-  "overall_summary"
-)
-
-
-# Display overall posterior means
-posterior_means %>%
-  arrange(n_neighbors, parameter) %>%
-  print(n = Inf)
 ```
 
 
