@@ -1,7 +1,8 @@
 
+library(glmnet)
+
 model_df_1 <- rent_AB %>%
-              mutate(log_sq_feet = log(sq_feet),
-                     i_one_bath = as.integer(baths == 1),
+              mutate(i_one_bath = as.integer(baths == 1),
                      i_one_bed = as.integer(beds == 1),
                      i_1b1b = i_one_bed*i_one_bath,
                      beds_c3 = pmin(beds, 3),
@@ -28,7 +29,9 @@ model_df_1 <- rent_AB %>%
                      baths_c4_i_House = baths_c4 * i_House,
                      i_not_Room = as.integer(i_Room == 0),
                      beds_c5_i_not_Room = beds_c5 * i_not_Room,
-                     baths_c4_i_not_Room = baths_c4 * i_not_Room)
+                     baths_c4_i_not_Room = baths_c4 * i_not_Room) %>%
+              select(c(price:baths, i_pets_allowed, i_Apartment:last_col())
+                     & !starts_with("sq_feet") & !i_immed_avail)
 
 model_df <- model_df_1 %>%
             filter(!is.na(sq_feet))
@@ -281,7 +284,8 @@ rnp1("beds_c5", data = model_df_1_train %>% filter(i_not_Room == 1))
 rnp1("baths_c4", data = model_df_1_train %>% filter(i_not_Room == 1))
 
 mod_17 <- lm(log_price ~ i_pets_allowed + i_Room + i_Basement + i_Furnished +
-               i_Furnished_i_Apartment + beds_c5_i_Apartment + beds_c5_i_not_Room + baths_c4_i_not_Room, data = model_df_1_train)
+               i_Furnished_i_Apartment + beds_c5_i_Apartment + beds_c5_i_not_Room + baths_c4_i_not_Room,
+             data = model_df_1_train)
 summary(mod_17)
 
 rnp2("beds_c5", mod_17, data = model_df_1_train)
@@ -289,10 +293,73 @@ rnp2("baths_c4", mod_17, data = model_df_1_train)
 rnp2("i_Apartment", mod_17, data = model_df_1_train)
 rnp2("i_House", mod_17, data = model_df_1_train)
 
-fitted_pred <- predict(mod_17, newdata = model_df_1_test)
+##### LASSO Model ####
 
-plot(fitted_pred, model_df_1_test$log_price)
+lasso_train <- model_df_1_train %>%
+                select(!c(price, log_price)) %>%
+                as.matrix()
+
+lasso_test <- model_df_1_test %>%
+              select(!c(price, log_price)) %>%
+              as.matrix()
+
+set.seed(535)
+mod_lasso <- cv.glmnet(lasso_train, model_df_1_train %>% pull(log_price),
+                       family = "gaussian", alpha = 1, type.measure = "mse", nfolds = 10)
+
+##### Assessing Models #####
+
+mod_17_pred <- predict(mod_17, newdata = model_df_1_test)
+mod_lasso_min_pred <- predict(mod_lasso, newx = lasso_test, s = "lambda.min")
+mod_lasso_1se_pred <- predict(mod_lasso, newx = lasso_test, s = "lambda.1se")
+
+plot(mod_17_pred, model_df_1_test$log_price)
+points(mod_lasso_min_pred, model_df_1_test$log_price, col = "red")
+points(mod_lasso_1se_pred, model_df_1_test$log_price, col = "blue")
 lines(x = 6:10, y = 6:10)
+
+mean((mod_17_pred - model_df_1_test$log_price)^2)
+assess.glmnet(mod_lasso_min_pred, newy = model_df_1_test$log_price, family = "gaussian")
+assess.glmnet(mod_lasso_1se_pred, newy = model_df_1_test$log_price, family = "gaussian")
+
+coef(mod_lasso, s = "lambda.min")
+coef(mod_lasso, s = "lambda.1se")
+
+get_num_features <- function(lambda) {
+  coef_vect <- as.numeric(coef(mod_lasso, s = lambda))
+  
+  return(length(coef_vect[abs(coef_vect) > 0]) - 1)
+}
+
+get_mse <- function(model_pred) {
+  return(mean((model_pred - model_df_1_test$log_price)^2))
+}
+
+plot_df <- tibble(Model = c("No_LASSO", "lambda.1se", "lambda.min"),
+                  `Number of Features` = c(8, get_num_features("lambda.1se"), get_num_features("lambda.min")),
+                  `Test MSE` = c(get_mse(mod_17_pred), get_mse(mod_lasso_1se_pred), get_mse(mod_lasso_min_pred)))
+
+scaling_factor <- max(plot_df$`Number of Features`) / max(plot_df$`Test MSE`) / 2
+
+plot_df <- plot_df %>%
+            pivot_longer(cols = !Model, names_to = "Quantity", values_to = "Value") %>%
+            mutate(Value = if_else(Quantity == "Test MSE", Value * scaling_factor, Value))
+
+p <- ggplot(plot_df, aes(x = Model, y = Value, fill = Quantity)) +
+  geom_col(position = position_dodge(width = 0.8), width = 0.7) +
+  scale_y_continuous(name = "Number of Features",
+                     sec.axis = sec_axis(transform = \(x) x / scaling_factor, name = "Test MSE")) +
+  scale_fill_manual(values = c("Number of Features" = "skyblue", "Test MSE" = "darkblue")) +
+  labs(title = "Linear Model Complexity vs. Test MSE",
+       x = "Model", fill = "Quantity") +
+  theme_minimal() +
+  theme(plot.title = element_text(hjust = 0.5, face = "bold"),
+        legend.position = "bottom")
+
+ggsave("linear_model_comp.png", plot = p,
+         width = 4, height = 4, units = "in", dpi = 300, bg = "white")
+
+
 
 
 
