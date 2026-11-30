@@ -698,6 +698,94 @@ for (chain_fits in fits) {
   }
 }
 
+First I have to calculate the values of phi, tau and sigma. This will come from the posterior means.
+
+I am using 2500 burn in which is 0.5 of the total iterations
+
+```{r}
+# Bit of organizing here
+# Neighbour counts
+nn_values <- c(25, 50, 100)
+
+# Organize the four chains for each neighbour count
+results_by_neighbors <- setNames(
+  lapply(nn_values, function(nn) {
+
+    chain_names <- paste0(
+      "result_nn", nn,
+      "_chain_", 1:4
+    )
+
+    mget(chain_names, envir = .GlobalEnv)
+
+  }),
+  as.character(nn_values)
+)
+
+extract_posterior_draws <- function(
+    chains,
+    component,
+    burnin = 2500
+) {
+
+  draws_by_chain <- lapply(chains, function(chain) {
+
+    # Check that the requested component exists
+    samples <- chain[[component]]
+
+    if (is.null(samples)) {
+      stop("Missing component: ", component)
+    }
+
+    # Convert posterior samples to matrix
+    draws <- as.matrix(samples)
+
+    # Check burn-in
+    if (burnin >= nrow(draws)) {
+      stop("Burn-in exceeds available samples.")
+    }
+
+    # Remove burn-in
+    draws <- draws[
+      seq.int(burnin + 1, nrow(draws)),
+      ,
+      drop = FALSE
+    ]
+
+    draws
+  })
+
+  # Verify that all chains have the same parameter columns
+  if (!all(vapply(
+    draws_by_chain,
+    function(x) identical(
+      colnames(x),
+      colnames(draws_by_chain[[1]])
+    ),
+    logical(1)
+  ))) {
+    stop("Parameter columns differ between chains.")
+  }
+
+  # Combine the four chains
+  do.call(rbind, draws_by_chain)
+}
+```
+
+
+
+```{r}
+# again hard coded 2500
+extract_nngp_parameters <- function(
+    chains,
+    burnin = 2500
+) {
+
+  # Extract covariance parameter draws
+  theta_draws <- extract_posterior_draws(
+    chains,
+    component = "p.theta.samples",
+    burnin = burnin
 # spNNGP uses phi * distance in the Matérn correlation.
 matern_cor <- function(distance, phi, nu) {
   scaled <- phi * distance
@@ -771,6 +859,32 @@ errors <- bind_rows(lapply(seq_len(nrow(posterior_means)), function(i) {
   )
 }))
 
+  # Extract intercept draws
+  beta_draws <- extract_posterior_draws(
+    chains,
+    component = "p.beta.samples",
+    burnin = burnin
+  )
+
+  # Required covariance parameters
+  required <- c(
+    "sigma.sq",
+    "tau.sq",
+    "phi"
+  )
+
+  if (!all(required %in% colnames(theta_draws))) {
+    stop("Required covariance parameters are missing.")
+  }
+
+  if (ncol(beta_draws) != 1) {
+    stop("Expected exactly one NNGP intercept.")
+  }
+
+  # Posterior means
+  theta_hat <- colMeans(theta_draws)
+
+  beta0_hat <- mean(beta_draws[, 1])
 knitr::kable(errors, digits = 5)
 
 errors %>%
@@ -791,6 +905,214 @@ errors %>%
 ```
 
 
+
+
+  return(list(
+    beta0_hat = beta0_hat,
+    sigma2_hat = unname(theta_hat["sigma.sq"]),
+    tau2_hat = unname(theta_hat["tau.sq"]),
+    phi_hat = unname(theta_hat["phi"])
+  ))
+}
+
+```
+
+
+```{r}
+burnin <- 2500
+
+params_by_neighbors <- lapply(
+  results_by_neighbors,
+  extract_nngp_parameters,
+  burnin = burnin
+)
+```
+
+
+Just to confirm I get parmeters:
+```{r}
+parameter_comparison <- do.call(
+  rbind,
+  lapply(names(params_by_neighbors), function(nn) {
+
+    p <- params_by_neighbors[[nn]]
+
+    c(
+      beta0 = p$beta0_hat,
+      sigma2 = p$sigma2_hat,
+      tau2 = p$tau2_hat,
+      phi = p$phi_hat
+    )
+  })
+)
+
+rownames(parameter_comparison) <- paste(
+  names(params_by_neighbors),
+  "neighbors"
+)
+
+parameter_comparison
+```
+
+
+For prediction we will use a full Matern covariance matrix based on the values computed above. 
+
+
+
+
+
+
+
+
+
+This function call predict on the OLS model to get fitted values and it also uses matern on the field package to get the covaraince matrix to get spatial correlation fitted values.
+
+```{r}
+calculate_full_gp_fitted <- function(
+    train_data,
+    train_spatial,
+    ols_fit,
+    params,
+    distance_matrix = NULL
+) {
+
+  # --------------------------------------------------
+  # 1. Calculate OLS fitted values and residuals
+  # --------------------------------------------------
+
+  ols_fitted <- as.numeric(
+    predict(ols_fit, newdata = train_data)
+  )
+
+  ols_residuals <- train_data$log_price - ols_fitted
+
+  # --------------------------------------------------
+  # 2. Aggregate residuals by unique spatial location
+  # --------------------------------------------------
+
+  residuals_by_site <- data.frame(
+    site_id = train_data$site_id,
+    resid_lm = ols_residuals
+  ) %>%
+    group_by(site_id) %>%
+    summarise(
+      spatial_response = mean(resid_lm),
+      .groups = "drop"
+    )
+
+  # Match aggregated residuals to spatial coordinates
+  idx <- match(
+    train_spatial$site_id,
+    residuals_by_site$site_id
+  )
+
+  if (anyNA(idx)) {
+    stop("Some spatial locations have no matching OLS residuals.")
+  }
+
+  spatial_response <- residuals_by_site$spatial_response[idx]
+
+  # --------------------------------------------------
+  # 3. Extract unique spatial coordinates
+  # --------------------------------------------------
+
+  coords <- as.matrix(
+    train_spatial[, c("x_km", "y_km")]
+  )
+
+  if (anyDuplicated(as.data.frame(coords))) {
+    stop("Duplicated spatial coordinates detected.")
+  }
+
+  # --------------------------------------------------
+  # 4. Extract covariance parameters
+  # --------------------------------------------------
+
+  sigma2 <- params$sigma2_hat
+  tau2 <- params$tau2_hat
+  phi <- params$phi_hat
+
+  # --------------------------------------------------
+  # 5. Calculate full Matérn covariance matrix
+  # --------------------------------------------------
+
+  if (is.null(distance_matrix)) {
+    distance_matrix <- as.matrix(dist(coords))
+  }
+
+  R <- fields::Matern(
+    distance_matrix,
+    aRange = 1 / phi,
+    smoothness = 1
+  )
+
+  Sigma_omega <- sigma2 * R
+
+  # Add nugget variance
+  C <- Sigma_omega
+  diag(C) <- diag(C) + tau2
+
+  # --------------------------------------------------
+  # 6. Calculate posterior mean spatial effects
+  # --------------------------------------------------
+
+  U <- chol(C)
+
+  alpha <- backsolve(
+    U,
+    forwardsolve(t(U), spatial_response)
+  )
+
+  omega_hat <- as.numeric(
+    Sigma_omega %*% alpha
+  )
+
+  # --------------------------------------------------
+  # 7. Match spatial effects to original observations
+  # --------------------------------------------------
+
+  site_effects <- data.frame(
+    site_id = train_spatial$site_id,
+    omega_hat = omega_hat
+  )
+
+  idx_original <- match(
+    train_data$site_id,
+    site_effects$site_id
+  )
+
+  if (anyNA(idx_original)) {
+    stop("Some original observations have no spatial effect.")
+  }
+
+  omega_original <- omega_hat[idx_original]
+
+  # --------------------------------------------------
+  # 8. Calculate final fitted values
+  # --------------------------------------------------
+
+  fitted_data <- train_data
+
+  fitted_data$ols_fitted <- ols_fitted
+  fitted_data$resid_lm <- ols_residuals
+  fitted_data$omega_hat <- omega_original
+
+  fitted_data$fitted_log_price_spatial <-
+    ols_fitted + omega_original
+
+  # --------------------------------------------------
+  # 9. Return results
+  # --------------------------------------------------
+
+  return(list(
+    fitted_data = fitted_data,
+    site_effects = site_effects,
+    omega_hat = omega_hat,
+    Sigma_omega = Sigma_omega,
+    C = C
+  ))
+}
+```
 
 
 
@@ -823,6 +1145,21 @@ runtime_results <- runtime_results %>%
     total_runtime_minutes = total_runtime / 60
   )
 
+```{r}
+D_train <- as.matrix(dist(coords_train))
+
+full_gp_results <- setNames(
+  lapply(
+    names(params_by_neighbors),
+    function(nn) {
+
+      calculate_full_gp_fitted(
+        train_data = rent_AB_train,
+        train_spatial = rent_AB_train_spatial,
+        ols_fit = rent_AB_lm,
+        params = params_by_neighbors[[nn]],
+        distance_matrix = D_train
+      )
 
 ggplot(
   runtime_results,
@@ -843,6 +1180,89 @@ ggplot(
   )
 ```
 
+plot:
+```{r}
+# Calculate RMSE for each spatial model
+training_errors <- bind_rows(
+  lapply(names(full_gp_results), function(nn) {
+
+    fitted_data <- full_gp_results[[nn]]$fitted_data
+
+    data.frame(
+      NN = as.integer(nn),
+      Model = paste0("OLS + Spatial (", nn, ")"),
+      RMSE = sqrt(mean(
+        (fitted_data$log_price -
+           fitted_data$fitted_log_price_spatial)^2
+      ))
+    )
+  })
+)
+
+# Calculate baseline OLS training RMSE
+ols_fitted <- predict(
+  rent_AB_lm,
+  newdata = rent_AB_train
+)
+
+ols_rmse <- sqrt(mean(
+  (rent_AB_train$log_price - ols_fitted)^2
+))
+
+training_errors
+ols_rmse
+
+ggplot(training_errors, aes(x = NN, y = RMSE)) +
+
+  geom_line(linewidth = 0.8) +
+
+  geom_point(size = 3) +
+
+  # Baseline OLS reference
+  geom_hline(
+    yintercept = ols_rmse,
+    linetype = "dashed",
+    linewidth = 0.8
+  ) +
+
+  annotate(
+    "text",
+    x = max(training_errors$NN),
+    y = ols_rmse,
+    label = paste0("OLS RMSE = ", round(ols_rmse, 4)),
+    hjust = 1,
+    vjust = -0.7
+  ) +
+
+  scale_x_continuous(
+    breaks = sort(training_errors$NN)
+  ) +
+
+  labs(
+    title = "Training RMSE by Number of Neighbors",
+    x = "Number of Nearest Neighbors",
+    y = "Training RMSE"
+  ) +
+
+  theme_minimal() +
+
+  theme(
+    plot.title = element_text(
+      hjust = 0.5,
+      face = "bold"
+    )
+  )
+```
+
+
+
+
+```{r}
+
+```
+
+
+
 
 Tradining erros vs # of neighbours plot
 
@@ -851,20 +1271,26 @@ Tradining erros vs # of neighbours plot
 ```
 
 
+
+ 
 ```{r}
 
 ```
 
 
 
-```{r}
-
-```
-
 
 ```{r}
 
 ```
+
+
+
+
+```{r}
+
+```
+
 
 
 ```{r}
